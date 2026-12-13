@@ -1,9 +1,10 @@
 from functools import lru_cache
+import os
 import secrets
 from typing import List
 
 from cryptography.fernet import Fernet
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,10 @@ def _ephemeral_secret() -> str:
 
 def _ephemeral_fernet_key() -> str:
     return Fernet.generate_key().decode("ascii")
+
+
+def _is_vercel_runtime() -> bool:
+    return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 
 
 class Settings(BaseSettings):
@@ -50,13 +55,57 @@ class Settings(BaseSettings):
     SECURITY_LOG_PATH: str = "logs/security_events.jsonl"
     SIMULATED_STORAGE_ROOT: str = "storage/uploads"
 
+    @model_validator(mode="after")
+    def _configure_runtime_defaults(self) -> "Settings":
+        # Normalize standard Postgres URLs for SQLAlchemy + psycopg3
+        if self.DATABASE_URL.startswith("postgres://"):
+            self.DATABASE_URL = self.DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+        elif self.DATABASE_URL.startswith("postgresql://") and "+psycopg" not in self.DATABASE_URL:
+            self.DATABASE_URL = self.DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+
+        if _is_vercel_runtime():
+            if "DATABASE_URL" not in os.environ:
+                pg_url = os.environ.get("POSTGRES_URL") or os.environ.get("DATABASE_URL_POOLED")
+                if pg_url:
+                    if pg_url.startswith("postgres://"):
+                        pg_url = pg_url.replace("postgres://", "postgresql+psycopg://", 1)
+                    elif pg_url.startswith("postgresql://") and "+psycopg" not in pg_url:
+                        pg_url = pg_url.replace("postgresql://", "postgresql+psycopg://", 1)
+                    self.DATABASE_URL = pg_url
+                else:
+                    # Vercel serverless bundle dir is read-only; /tmp is writable per warm instance
+                    self.DATABASE_URL = "sqlite:////tmp/clearshield_local.db"
+
+            if "SECURITY_LOG_PATH" not in os.environ:
+                self.SECURITY_LOG_PATH = "/tmp/clearshield/logs/security_events.jsonl"
+            if "SIMULATED_STORAGE_ROOT" not in os.environ:
+                self.SIMULATED_STORAGE_ROOT = "/tmp/clearshield/storage/uploads"
+            if "COOKIE_SECURE" not in os.environ:
+                self.COOKIE_SECURE = True
+
+        return self
+
     @property
     def allowed_origins_list(self) -> List[str]:
-        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
+        origins = [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
+        for env_key in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+            host = os.environ.get(env_key, "").strip()
+            if host:
+                url = host if host.startswith("https://") else f"https://{host}"
+                if url not in origins:
+                    origins.append(url)
+        return origins
 
     @property
     def trusted_hosts_list(self) -> List[str]:
-        return [host.strip() for host in self.TRUSTED_HOSTS.split(",") if host.strip()]
+        hosts = [host.strip() for host in self.TRUSTED_HOSTS.split(",") if host.strip()]
+        if _is_vercel_runtime() and "*.vercel.app" not in hosts:
+            hosts.append("*.vercel.app")
+        for env_key in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+            host = os.environ.get(env_key, "").strip().removeprefix("https://").removeprefix("http://")
+            if host and host not in hosts:
+                hosts.append(host)
+        return hosts
 
 
 @lru_cache
