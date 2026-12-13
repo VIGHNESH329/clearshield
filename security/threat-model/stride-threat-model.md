@@ -1,0 +1,14 @@
+# ClearShield STRIDE Threat Model
+
+> **Scope:** Local ClearShield Financial & Tax Compliance SaaS simulation (`frontend/`, `backend/`, `postgres`, `nginx`).
+
+## STRIDE Matrix
+
+| Category | Threat Description | Affected Asset | Attack Scenario | Likelihood | Impact | Risk Rating | Mitigation Implemented |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Spoofing** | Attacker impersonates a finance administrator or SOC analyst. | Authentication API & Session Store | Automated credential stuffing or session token guessing against `/api/v1/auth/login`. | Medium | High | **High** | Argon2id password hashing (`argon2-cffi`), cryptographically random SHA-256 hashed server sessions, TOTP MFA + single-use recovery codes, sliding-window rate limiting, and progressive 5-attempt account lockout. |
+| **Tampering** | Malicious actor alters GST tax values, customer `tenant_id`, or `is_platform_admin` flag. | Invoice Engine & Request Payloads | Submitting modified `total_amount` or injecting extra JSON keys (`is_platform_admin: true`, `tenant_id`). | Medium | High | **High** | Server-side `Decimal` GST calculation (`calculate_invoice_totals`), Pydantic `StrictModel(extra="forbid")` rejecting unknown fields with HTTP 422, and server-resolved `session.active_tenant_id`. |
+| **Repudiation** | Insider denies deleting an invoice, changing an alert, or modifying user roles. | Financial Ledger & RBAC Audit Trail | Disputing destructive or administrative mutations after the fact. | Low | Medium | **Medium** | Immutable UTC `audit_logs` table recording `actor_user_id`, `tenant_id`, `action`, `resource_id`, `ip_address`, and structured `details`. |
+| **Information Disclosure** | Unauthorized read of another tenant's invoices or plaintext GSTIN / MFA secrets. | `invoices`, `customers`, `mfa_credentials` | Cross-tenant IDOR (`GET /api/v1/invoices/{other_org_id}`) or database backup inspection. | Medium | Critical | **High** | `verify_tenant_ownership()` returns 404 + emits critical SOC alert; Fernet authenticated encryption at rest for `gstin_encrypted` and `totp_secret_encrypted`; masked GSTIN DTOs. |
+| **Denial of Service** | High-volume login floods exhausting Argon2id CPU or upload disk space. | Auth Endpoints & Attachment Storage | Rapid automated POSTs to `/api/v1/auth/login` or multi-GB upload payloads. | Medium | Medium | **Medium** | Sliding-window per-IP rate limiter (`429 Retry-After`), 2 MB attachment cap, Nginx `client_max_body_size 5m`, and SQLAlchemy connection pooling. |
+| **Elevation of Privilege** | Standard employee accesses SOC console or promotes themselves to `org_admin`. | RBAC & User Management Endpoints | Calling `PUT /api/v1/users/members/{id}/role` or `GET /api/v1/security/events` as `employee`. | Low | Critical | **Medium** | Deny-by-default `require_permission()`, explicit self-role-change block (`403`), and automatic `authz.privilege_escalation_attempt` critical SOC alerting. |
