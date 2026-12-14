@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
@@ -21,10 +22,15 @@ logger = logging.getLogger("clearshield")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception:
+        logger.warning("Database create_all skipped or raced during startup", exc_info=True)
     db = SessionLocal()
     try:
         seed_demo_data(db)
+    except IntegrityError:
+        db.rollback()
     finally:
         db.close()
     yield
